@@ -324,7 +324,11 @@ class PithTrainRayActor(TrainRayActor):
         args, model = self.args, training.model
 
         model.train()
-        microbatches = get_microbatches(args, rollout_data, micro_batch_indices, distributed.device)
+        # --enable-mtp-training follows the config (arguments.py), so every rank builds the same
+        # micro-batches; only the rank with the last stage reads the MTP inputs.
+        microbatches = get_microbatches(
+            args, rollout_data, micro_batch_indices, distributed.device, mtp=args.enable_mtp_training
+        )
         if self.routing_replay is not None:
             self.routing_replay.load(rollout_data, micro_batch_indices, distributed.device)
         make_objective = make_policy_objective if args.loss_type == "policy_loss" else make_sft_objective

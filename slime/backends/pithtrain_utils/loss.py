@@ -15,6 +15,7 @@ reported metrics are unnormalized on the same terms, so the actor divides them b
 
 import argparse
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 from pithtrain.contexts import distributed
@@ -134,6 +135,40 @@ def _get_reducer(
     )
 
 
+def _unpack_outputs(model_outputs: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """
+    Split the model outputs into the logits and the multi-token-prediction logits, None without an
+    MTP layer. PithTrain returns the pair from a model that has one.
+    """
+    logits, *mtp_logits = model_outputs
+    assert len(mtp_logits) <= 1, f"expected (logits,) or (logits, mtp_logits), got {len(model_outputs)} outputs"
+    return logits, (mtp_logits[0] if mtp_logits else None)
+
+
+def _mtp_loss(
+    args: argparse.Namespace,
+    mtp_logits: torch.Tensor,
+    vocab_parallel_group: ProcessGroup,
+    objective_inputs: ObjectiveInputs,
+    cp_size: int,
+) -> torch.Tensor:
+    """
+    The cross-entropy of the MTP logits over the response tokens they predict, reduced as the main
+    loss is: the same reducer and denominators, with each sample's mask shifted to the tokens the MTP
+    layer predicts (the first response token is none of them). The gradient reaches the MTP layer
+    alone, as on the Megatron backend under mtp_detach_heads: PithTrain feeds the layer the detached
+    trunk state and embedding, and detaches the shared head's weight on its path.
+    """
+    assert (
+        objective_inputs.mtp_targets is not None and objective_inputs.mtp_loss_masks is not None
+    ), "the model has an MTP layer, but the micro-batch carries no MTP targets"
+    inputs = replace(
+        objective_inputs, targets=objective_inputs.mtp_targets, loss_masks=objective_inputs.mtp_loss_masks
+    )
+    log_probs, _ = _response_log_probs(args, mtp_logits, vocab_parallel_group, inputs, with_entropy=False)
+    return -_get_reducer(args, inputs, log_probs.dtype, cp_size)(log_probs)
+
+
 def make_sft_objective(args: argparse.Namespace, vocab_parallel_group: ProcessGroup, cp_size: int) -> Objective:
     """
     Build the closure DualPipeV.step invokes once per micro-batch for supervised fine-tuning.
@@ -147,16 +182,23 @@ def make_sft_objective(args: argparse.Namespace, vocab_parallel_group: ProcessGr
     def objective(
         model_outputs: tuple[torch.Tensor, ...], objective_inputs: ObjectiveInputs
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        (logits,) = model_outputs
+        logits, mtp_logits = _unpack_outputs(model_outputs)
         log_probs, _ = _response_log_probs(args, logits, vocab_parallel_group, objective_inputs, with_entropy=False)
         loss = -_get_reducer(args, objective_inputs, log_probs.dtype, cp_size)(log_probs)
+        metrics = dict()
+        if mtp_logits is not None:
+            mtp_loss = _mtp_loss(args, mtp_logits, vocab_parallel_group, objective_inputs, cp_size)
+            loss = loss + args.mtp_loss_scaling_factor * mtp_loss
+            metrics["mtp_loss"] = mtp_loss.detach()
 
         # An all-zero-length micro-batch reduces to the Python int 0, which DualPipeV cannot
-        # backpropagate. The zero multiple makes it a tensor and keeps the autograd graph connected.
+        # backpropagate. The zero multiple makes it a tensor and keeps the autograd graph connected
+        # to every model output.
         if log_probs.numel() == 0:
-            loss = loss + 0 * logits.sum()
+            loss = loss + 0 * sum(output.sum() for output in model_outputs)
+        metrics["loss"] = loss.detach()
 
-        return loss, {"loss": loss.detach()}
+        return loss, metrics
 
     return objective
 
@@ -179,7 +221,7 @@ def make_policy_objective(args: argparse.Namespace, vocab_parallel_group: Proces
     def objective(
         model_outputs: tuple[torch.Tensor, ...], objective_inputs: ObjectiveInputs
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        (logits,) = model_outputs
+        logits, mtp_logits = _unpack_outputs(model_outputs)
         if args.rollout_temperature != 1.0:
             logits = logits / args.rollout_temperature
 
@@ -244,8 +286,14 @@ def make_policy_objective(args: argparse.Namespace, vocab_parallel_group: Proces
                 (compared - rollout_log_probs.to(dtype=log_probs.dtype)).abs()
             ).detach()
 
+        # The draft the engines decode with: its cross-entropy, scaled into the loss as on Megatron.
+        if mtp_logits is not None:
+            mtp_loss = _mtp_loss(args, mtp_logits, vocab_parallel_group, objective_inputs, cp_size)
+            loss = loss + args.mtp_loss_scaling_factor * mtp_loss
+            metrics["mtp_loss"] = mtp_loss.detach()
+
         if log_probs.numel() == 0:
-            loss = loss + 0 * logits.sum()
+            loss = loss + 0 * sum(output.sum() for output in model_outputs)
         metrics["loss"] = loss.detach()
 
         return loss, metrics

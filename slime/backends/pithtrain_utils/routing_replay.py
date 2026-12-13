@@ -45,13 +45,17 @@ class RoutingReplay:
 
         Gates are found through their decoder layer, whose idx attribute holds the global layer id.
         Every gated layer must also be an MoE layer in moe_layer_freq, so a mismatch fails here
-        rather than as a missing route during a step.
+        rather than as a missing route during a step. A gate past the decoder layers belongs to a
+        multi-token-prediction layer (GLM-4.7-Flash: idx 47 of 47 layers), which SGLang records no
+        routes for, so it keeps its own routing.
         """
         for module in model.modules():
             gate = getattr(getattr(module, "mlp", None), "gate", None)
             if gate is None or not hasattr(module, "idx"):
                 continue
             layer_id = int(module.idx)
+            if layer_id >= len(self.moe_layer_freq):
+                continue
             assert hasattr(gate, "router_replay"), (
                 f"the MoE gate of layer {layer_id} has no router_replay hook; routing replay "
                 f"requires a PithTrain model that provides it."

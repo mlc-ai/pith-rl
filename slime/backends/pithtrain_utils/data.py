@@ -5,6 +5,10 @@ Each micro-batch is one packed (1, T) row: the samples build_dp_schedule assigne
 concatenated along T, with cu_seqlens holding the int32 offsets [0, ..., T]. Under FP8 training a
 padding document follows them up to a multiple of 128 tokens (see padded_num_tokens). The loss
 masks pass through unchanged and loss.py applies them, so no label is set to -100.
+
+With a multi-token-prediction layer the micro-batch also carries its inputs: epilog_inputs holds
+the next tokens the layer embeds, and ObjectiveInputs the labels one token further with the loss
+masks shifted to them.
 """
 
 import argparse
@@ -37,6 +41,12 @@ class ObjectiveInputs:
         rollout_log_probs: SGLang's per-token log-probs, concatenated in response_spans order.
             They are the old log-probs under --use-rollout-logprobs, and otherwise feed only the
             train_rollout_logprob_abs_diff metric.
+        mtp_targets: int64, the token after targets at every packed position, the label of the
+            multi-token-prediction layer, or None without one. The last two positions of each
+            sample hold 0 and are never scored.
+        mtp_loss_masks: one mask per sample for the MTP logits over response_spans, or None. The
+            MTP logits at a span position predict the token the next position's logits score, so
+            each mask is the loss mask shifted one token earlier, with 0 at the span's last position.
     """
 
     targets: torch.Tensor
@@ -45,6 +55,8 @@ class ObjectiveInputs:
     sample_denominators: torch.Tensor | None
     advantages: torch.Tensor | None = None
     rollout_log_probs: torch.Tensor | None = None
+    mtp_targets: torch.Tensor | None = None
+    mtp_loss_masks: list[torch.Tensor] | None = None
 
     def num_loss_tokens(self) -> torch.Tensor:
         """
@@ -65,7 +77,7 @@ def padded_num_tokens(args: argparse.Namespace, num_tokens: int) -> int:
 
 
 def _build_microbatch(
-    args: argparse.Namespace, rollout_data: RolloutBatch, indices: list[int], device: torch.device
+    args: argparse.Namespace, rollout_data: RolloutBatch, indices: list[int], device: torch.device, mtp: bool
 ) -> Microbatch:
     tokens = [rollout_data["tokens"][i] for i in indices]
     total_lengths = [int(rollout_data["total_lengths"][i]) for i in indices]
@@ -87,9 +99,11 @@ def _build_microbatch(
     )
 
     targets = torch.zeros(num_padded, dtype=torch.long, device=device)
+    mtp_targets = torch.zeros_like(targets) if mtp else None
+    mtp_loss_masks: list[torch.Tensor] | None = [] if mtp else None
     response_spans: list[tuple[int, int]] = []
-    for offset, token_ids, total_length, response_length in zip(
-        offsets[:-1], tokens, total_lengths, response_lengths, strict=True
+    for offset, token_ids, total_length, response_length, loss_mask in zip(
+        offsets[:-1], tokens, total_lengths, response_lengths, loss_masks, strict=True
     ):
         assert token_ids.size(0) == total_length, f"{token_ids.size(0)=} != {total_length=}"
         prompt_length = total_length - response_length
@@ -100,6 +114,9 @@ def _build_microbatch(
         )
         targets[offset : offset + total_length - 1] = token_ids[1:total_length]
         response_spans.append((offset + prompt_length - 1, response_length))
+        if mtp:
+            mtp_targets[offset : offset + total_length - 2] = token_ids[2:total_length]
+            mtp_loss_masks.append(torch.cat([loss_mask[1:], loss_mask.new_zeros(1)]))
 
     sample_denominators = None
     if "rollout_mask_sums" in rollout_data:
@@ -111,6 +128,8 @@ def _build_microbatch(
         input_ids = torch.cat([input_ids, input_ids.new_zeros(num_padded - num_tokens)])
         offsets.append(num_padded)
 
+    # The MTP layer embeds the token after each input token: targets holds those ids, with 0 at the
+    # positions nothing scores.
     return Microbatch(
         model_inputs=(input_ids.unsqueeze(0),),
         cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device=device),
@@ -121,7 +140,10 @@ def _build_microbatch(
             sample_denominators=sample_denominators,
             advantages=_concat_response_field(rollout_data, "advantages", indices),
             rollout_log_probs=_concat_response_field(rollout_data, "rollout_log_probs", indices),
+            mtp_targets=mtp_targets,
+            mtp_loss_masks=mtp_loss_masks,
         ),
+        epilog_inputs=(targets.unsqueeze(0),) if mtp else (),
     )
 
 
@@ -140,11 +162,13 @@ def get_microbatches(
     rollout_data: RolloutBatch,
     micro_batch_indices: list[list[int]],
     device: torch.device,
+    mtp: bool = False,
 ) -> list[Microbatch]:
     """
     Build the micro-batches of one training step, in the order slime scheduled them.
 
     micro_batch_indices holds one list of local sample indices per micro-batch. build_dp_schedule
-    makes their count a multiple of pithtrain.pipeline.min_chunks.
+    makes their count a multiple of pithtrain.pipeline.min_chunks. mtp adds the inputs of a
+    multi-token-prediction layer.
     """
-    return [_build_microbatch(args, rollout_data, indices, device) for indices in micro_batch_indices]
+    return [_build_microbatch(args, rollout_data, indices, device, mtp) for indices in micro_batch_indices]

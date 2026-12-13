@@ -88,6 +88,9 @@ def _derive_model_shape(args: argparse.Namespace, hf_config: PretrainedConfig) -
     spellings["qk_head_dim"] = ("qk_nope_head_dim",)
     spellings["qk_pos_emb_head_dim"] = ("qk_rope_head_dim",)
     spellings["v_head_dim"] = ("v_head_dim",)
+    # The multi-token-prediction layers PithTrain builds from the config; --mtp-num-layers names the
+    # same count to Megatron.
+    spellings["mtp_num_layers"] = ("num_nextn_predict_layers",)
     for name, candidates in spellings.items():
         value = None
         for candidate in candidates:
@@ -282,8 +285,19 @@ def validate_args(args: argparse.Namespace) -> None:
             f"HuggingFace config at {args.pithtrain.training.model}."
         )
 
-    if args.enable_mtp_training:
-        raise ValueError("PithRL doesn't support --enable-mtp-training: PithTrain has no multi-token-prediction head.")
+    # PithTrain builds the multi-token-prediction layer the config declares, runs it in every step
+    # and trains it from its loss, so the flag follows the config.
+    if args.mtp_num_layers and not args.enable_mtp_training:
+        raise ValueError(
+            f"PithRL needs --enable-mtp-training with this model: the config.json of training.model has "
+            f"num_nextn_predict_layers {args.mtp_num_layers}, and PithTrain trains the multi-token-prediction "
+            f"layer it builds from it. To leave the layer out, set num_nextn_predict_layers to 0 there."
+        )
+    if args.enable_mtp_training and not args.mtp_num_layers:
+        raise ValueError(
+            "PithRL doesn't support --enable-mtp-training with this model: the config.json of training.model "
+            "has no num_nextn_predict_layers, so PithTrain builds no multi-token-prediction layer."
+        )
     if args.recompute_loss_function:
         raise ValueError(
             "PithRL doesn't support --recompute-loss-function: the objective runs inside the DualPipeV schedule."

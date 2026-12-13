@@ -22,7 +22,7 @@ hand-off with a NCCL broadcast from rank 0.
 import argparse
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -133,6 +133,27 @@ def hf_index_names(hf_checkpoint: Path) -> set[str] | None:
         return set(json.load(f)["weight_map"])
 
 
+def _unsynced_mtp_names(hf_checkpoint: str, expected: set[str], holders: Iterable[str]) -> set[str]:
+    """
+    Return the names of the checkpoint's multi-token-prediction layers that no rank sends.
+
+    A checkpoint stores an MTP layer as model.layers.<num_hidden_layers + i>.*, with copies of the
+    embedding and of the output head under it. PithTrain holds those two once, and the engines' draft
+    model reads them from the target (SGLang's glm4_moe_lite loader skips them), so they are never
+    sent. A trainer without the layer (num_nextn_predict_layers 0 in the config training.model points
+    to) sends none of its names, and the engines keep the checkpoint's draft.
+    """
+    with open(Path(hf_checkpoint) / "config.json", encoding="utf-8") as f:
+        config = json.load(f)
+    config = config.get("text_config", config)
+    num_layers, num_mtp_layers = config["num_hidden_layers"], config.get("num_nextn_predict_layers") or 0
+    prefixes = tuple(f"model.layers.{num_layers + i}." for i in range(num_mtp_layers))
+    mtp_names = {name for name in expected if name.startswith(prefixes)}
+    if not mtp_names & set(holders):
+        return mtp_names
+    return {name for name in mtp_names if name.endswith(("embed_tokens.weight", "shared_head.head.weight"))}
+
+
 @dataclass(frozen=True)
 class _Parameter:
     """
@@ -223,7 +244,8 @@ def _build_plan(hf_checkpoint: str, bucket_bytes: int, force_ue8m0_scale: bool) 
 
     expected = hf_index_names(Path(hf_checkpoint))
     if expected is not None:
-        missing, unexpected = sorted(expected - set(holders)), sorted(set(holders) - expected)
+        missing = sorted(expected - set(holders) - _unsynced_mtp_names(hf_checkpoint, expected, holders))
+        unexpected = sorted(set(holders) - expected)
         assert not missing and not unexpected, (
             f"the parameters PithTrain yields do not match {hf_checkpoint}: "
             f"{len(missing)} missing (first {missing[:4]}), {len(unexpected)} unexpected "
